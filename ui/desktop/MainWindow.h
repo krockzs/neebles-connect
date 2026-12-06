@@ -26,6 +26,7 @@ class QTimer;
 class QResizeEvent;
 class QScrollArea;
 class VncPane;
+class SshPane;
 
 struct ConnectProfile {
     QString id;
@@ -87,6 +88,10 @@ private:
     void deleteProfile(const ConnectProfile&);
     void openProfile(const ConnectProfile&, int protocol, const QString& password = {});
     void connectSaved(const QString& profileId, int protocol);
+    void connectSavedSsh(const QString& profileId, SshPane* pane);
+    SshPane* createSavedSsh(const ConnectProfile& profile, QTabWidget* sub);
+    void addSavedSsh(const QString& profileId, QTabWidget* sub);
+    QString savedTabSignature(const ConnectProfile& profile) const;
     void closeSavedSessions();
     bool ensureVaultReady();
     void configureFixedProtocol(const ConnectProfile&, int protocol);
@@ -103,6 +108,8 @@ private:
     QString moduleRoot_;
     QString version_;
     QVector<ConnectProfile> profiles_;
+    // Volatile, monotonically increasing labels per equipment in this process.
+    QHash<QString, quint64> sshSequence_;
     QHash<QString,int> vsCodeCounts_;
     QHash<QString,QVector<QPair<QString,QString>>> vsCodeTabs_;
     QString editingId_;

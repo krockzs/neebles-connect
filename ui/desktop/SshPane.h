@@ -26,6 +26,12 @@ public:
     void setCredentialProvider(std::function<bool(QString&)> provider) { credentialProvider_ = std::move(provider); }
     void setConnectRequestHandler(std::function<void()> handler) { connectRequestHandler_ = std::move(handler); }
     void disconnectNow();
+    bool busy() const { return credentialPending_ || (session_ && session_->running.load()); }
+    quint64 beginCredentialRequest();
+    bool finishCredentialRequest(quint64 generation);
+    bool matchesEndpoint(const QString& host, int port, const QString& user) const {
+        return host_ == host && port_ == port && user_ == user;
+    }
     bool connected() const { return session_ && session_->authenticated.load(); }
     bool copySelectedText() const;
     QPushButton* connectControl() const { return connect_; }
@@ -67,4 +73,6 @@ private:
     QPushButton* connect_ = nullptr;
     QPushButton* disconnect_ = nullptr;
     SessionPtr session_;
+    quint64 credentialGeneration_ = 0;
+    bool credentialPending_ = false;
 };

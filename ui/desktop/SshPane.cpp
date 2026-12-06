@@ -20,6 +20,7 @@
 #include <QPushButton>
 #include <QSaveFile>
 #include <QStandardPaths>
+#include <QTimer>
 #include <QVBoxLayout>
 
 #include <libssh2.h>
@@ -58,33 +59,51 @@ QString identityKey(const QString& host,int port) {
 
 // Fingerprint pinning is per host:port. This is a development-only trust store.
 // Existing pins are NEVER replaced automatically, including after a failed match.
-bool reviewPin(const QString& host,int port,const QString& fp,QWidget* parent) {
+bool reviewPin(const QString& host,int port,const QString& fp,
+               const std::function<bool()>& stillValid) {
     const QString path=hostKeyPath();
-    if (path.isEmpty()) return false;
-    QFile source(path);
-    QJsonObject doc;
-    if (source.exists()) {
+    if (path.isEmpty() || !stillValid()) return false;
+    const auto loadPins = [&path](QJsonObject& doc) {
+        doc = QJsonObject{};
+        QFile source(path);
+        if (!source.exists()) return true;
         if (!source.open(QIODevice::ReadOnly)) return false;
         QJsonParseError error{};
-        const QJsonDocument parsed=QJsonDocument::fromJson(source.readAll(),&error);
+        const auto parsed=QJsonDocument::fromJson(source.readAll(),&error);
         if (error.error!=QJsonParseError::NoError || !parsed.isObject()) return false;
         doc=parsed.object();
-    }
+        return true;
+    };
+    QJsonObject doc;
+    if (!loadPins(doc)) return false;
     const QString id=identityKey(host,port);
+    // Parentless stack dialog: a saved pane can disappear during its nested
+    // event loop (Secrets lock). The timer cancels the dialog with the session.
+    const auto review = [&stillValid](QMessageBox& box) {
+        box.setWindowModality(Qt::ApplicationModal);
+        QTimer timer;
+        QObject::connect(&timer,&QTimer::timeout,&box,[&]() {
+            if (!stillValid()) box.reject();
+        });
+        timer.start(100);
+        return stillValid() ? box.exec() : int(QDialog::Rejected);
+    };
     if (doc.contains(id)) {
-        if (doc.value(id).toString()==fp) return true;
-        QMessageBox::critical(parent,QStringLiteral("SSH: clave de servidor cambiada"),
-            QStringLiteral("La huella SSH de %1:%2 NO coincide con la que aceptaste antes.\n"
-                           "Se rechazó la conexión ANTES de enviar credenciales.\n"
-                           "No se sobrescribirá la huella automáticamente.").arg(host).arg(port));
+        if (doc.value(id).toString()==fp) return stillValid();
+        QMessageBox changed(QMessageBox::Critical,QStringLiteral("SSH: clave de servidor cambiada"),
+            QStringLiteral("La huella SSH de %1:%2 NO coincide con la aceptada. Se rechazó la conexión antes de enviar credenciales.").arg(host).arg(port),
+            QMessageBox::Ok);
+        review(changed);
         return false;
     }
-    const auto answer=QMessageBox::question(parent,QStringLiteral("Verificar identidad SSH"),
-        QStringLiteral("Servidor: %1:%2\nHuella SHA-256:\n%3\n\n"
-                       "Comprueba esta huella por un canal independiente. "
-                       "¿Confías en esta clave pública y deseas guardarla como referencia?")
-            .arg(host).arg(port).arg(fp),QMessageBox::Yes|QMessageBox::No,QMessageBox::No);
-    if (answer!=QMessageBox::Yes) return false;
+    QMessageBox confirm(QMessageBox::Question,QStringLiteral("Verificar identidad SSH"),
+        QStringLiteral("Servidor: %1:%2\nHuella SHA-256:\n%3\n\nComprueba esta huella por un canal independiente. ¿Confías en esta clave pública?").arg(host).arg(port).arg(fp),
+        QMessageBox::Yes|QMessageBox::No);
+    confirm.setDefaultButton(QMessageBox::No);
+    if (review(confirm)!=QMessageBox::Yes || !stillValid()) return false;
+    // Re-read after the modal loop; another SSH session may have pinned a key.
+    if (!loadPins(doc)) return false;
+    if (doc.contains(id)) return doc.value(id).toString()==fp && stillValid();
     const QString folder=QFileInfo(path).absolutePath();
     if (!QDir().mkpath(folder)) return false;
     QFile::setPermissions(folder,QFileDevice::ReadOwner|QFileDevice::WriteOwner|QFileDevice::ExeOwner);
@@ -93,7 +112,7 @@ bool reviewPin(const QString& host,int port,const QString& fp,QWidget* parent) {
     if (!target.open(QIODevice::WriteOnly)) return false;
     if (!target.setPermissions(QFileDevice::ReadOwner|QFileDevice::WriteOwner)) return false;
     const QByteArray encoded=QJsonDocument(doc).toJson(QJsonDocument::Indented);
-    if (target.write(encoded)!=encoded.size()) return false;
+    if (target.write(encoded)!=encoded.size() || !stillValid()) return false;
     return target.commit();
 }
 
@@ -177,6 +196,7 @@ SshPane::SshPane(QString host,int port,QString username,QWidget* parent)
     disconnect_->hide();
 
     terminal_=new SshTerminal(this);
+    setFocusProxy(terminal_);
     layout->addWidget(terminal_,1);
 
     status_=new QLabel(QStringLiteral("SSH · %1@%2:%3 · desconectado").arg(user_,host_).arg(port_),this);
@@ -263,7 +283,10 @@ bool SshPane::reviewHostKey(const SessionPtr& state,
                 verdict->store(-1);
                 return;
             }
-            const bool accepted=reviewPin(host,port,fingerprint,owner);
+            const bool accepted=reviewPin(host,port,fingerprint,[state,owner]() {
+                return owner && owner->session_ == state && state->running.load() &&
+                       !state->cancelled.load();
+            });
             verdict->store(accepted?1:-1);
         }, Qt::QueuedConnection);
     } else return false;
@@ -277,9 +300,27 @@ bool SshPane::reviewHostKey(const SessionPtr& state,
     return state->running.load() && verdict->load()==1;
 }
 
+quint64 SshPane::beginCredentialRequest() {
+    if (busy()) return 0;
+    credentialPending_ = true;
+    connect_->setEnabled(false);
+    disconnect_->setEnabled(true);
+    status_->setText(QStringLiteral("SSH · leyendo credencial de Secrets…"));
+    return ++credentialGeneration_;
+}
+
+bool SshPane::finishCredentialRequest(quint64 generation) {
+    if (!credentialPending_ || generation != credentialGeneration_) return false;
+    credentialPending_ = false;
+    connect_->setEnabled(true);
+    disconnect_->setEnabled(false);
+    status_->setText(QStringLiteral("SSH · desconectado"));
+    return true;
+}
+
 void SshPane::connectNow(const QString& oneShotPassword) {
     if (accessGuard_ && !accessGuard_()) return;
-    if (session_ && session_->running.load()) return;
+    if (busy()) return;
     if (user_.trimmed().isEmpty()) {
         QMessageBox::warning(this,QStringLiteral("SSH"),QStringLiteral("SSH necesita un nombre de usuario."));
         return;
@@ -290,10 +331,15 @@ void SshPane::connectNow(const QString& oneShotPassword) {
     }
     if (password.isEmpty()) {
         bool ok=false;
-        password=QInputDialog::getText(this,QStringLiteral("Autenticación SSH"),
+        const QPointer<SshPane> guarded(this);
+        const auto generation = credentialGeneration_;
+        password=QInputDialog::getText(window(),QStringLiteral("Autenticación SSH"),
             QStringLiteral("Clave SSH de %1@%2 (no se guardará):").arg(user_,host_),
             QLineEdit::Password,QString(),&ok);
-        if (!ok) {password.fill(QChar('\0'));return;}
+        if (!guarded || !ok || generation != guarded->credentialGeneration_ ||
+            (guarded->accessGuard_ && !guarded->accessGuard_())) {
+            password.fill(QChar('\0')); return;
+        }
     }
     QByteArray secret=password.toUtf8();
     password.fill(QChar('\0'));
@@ -325,6 +371,8 @@ void SshPane::connectNow(const QString& oneShotPassword) {
 }
 
 void SshPane::disconnectNow() {
+    ++credentialGeneration_;
+    credentialPending_ = false;
     auto state=session_;
     if (state) {
         state->cancelled.store(true);

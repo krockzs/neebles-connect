@@ -205,7 +205,7 @@ bool SshTerminal::copyAllTextToClipboard() const {
 }
 
 bool SshTerminal::pasteClipboardText() {
-    if (!send_) return false;
+    if (!send_ || !hasFocus()) return false;
 
     const QString text = QApplication::clipboard()->text(
         QClipboard::Clipboard);
@@ -460,10 +460,10 @@ bool SshTerminal::event(QEvent* event) {
     if (send_ && (kind == QEvent::ShortcutOverride ||
                   kind == QEvent::KeyPress || kind == QEvent::KeyRelease)) {
         auto* key = static_cast<QKeyEvent*>(event);
-        const bool copyShortcut = key->key() == Qt::Key_C &&
-            (key->modifiers() & (Qt::ControlModifier | Qt::ShiftModifier)) ==
-            (Qt::ControlModifier | Qt::ShiftModifier);
-        if (key->key() == Qt::Key_Tab || key->key() == Qt::Key_Backtab || copyShortcut) {
+        const bool clipboardShortcut = hasFocus() &&
+            (key->modifiers() & Qt::ControlModifier) &&
+            (key->key() == Qt::Key_C || key->key() == Qt::Key_V);
+        if (key->key() == Qt::Key_Tab || key->key() == Qt::Key_Backtab || clipboardShortcut) {
             if (kind == QEvent::KeyPress) keyPressEvent(key);
             else key->accept(); // No separate SSH key-up packet.
             return key->isAccepted();
@@ -478,14 +478,14 @@ void SshTerminal::keyPressEvent(QKeyEvent* event) {
     const int key=event->key();
     const bool ctrl=event->modifiers() & Qt::ControlModifier;
     const bool shift=event->modifiers() & Qt::ShiftModifier;
-    if (ctrl && shift && key == Qt::Key_C) {
-        if (copySelectionToClipboard()) event->accept();
-        else event->ignore();
+    if (ctrl && key == Qt::Key_C && (shift || hasSelection_)) {
+        if (hasFocus()) copySelectionToClipboard();
+        event->accept(); // Never interrupt a remote shell when copying.
         return;
     }
-    if (ctrl && shift && key==Qt::Key_V) {
-        if (pasteClipboardText()) event->accept();
-        else event->ignore();
+    if (ctrl && key==Qt::Key_V) {
+        if (hasFocus()) pasteClipboardText();
+        event->accept();
         return;
     } else if (ctrl && key>=Qt::Key_A && key<=Qt::Key_Z) {
         input.append(static_cast<char>(key-Qt::Key_A+1));

@@ -186,6 +186,21 @@ std::pair<QPushButton*, QPushButton*> selectedPaneActions(QTabWidget* sub) {
     return {nullptr, nullptr};
 }
 
+// Instance ownership is determined by the pane object, never its tab index or label.
+// Both Stop and the tab X use this one destruction path.
+void closeExtraSsh(QTabWidget* sub, SshPane* pane) {
+    if (!sub || !pane || !pane->property("sshExtra").toBool()) return;
+    const int index = sub->indexOf(pane);
+    if (index <= 0) return;
+    const bool selected = sub->currentWidget() == pane;
+    QPointer<QWidget> previous(sub->currentWidget());
+    pane->disconnectNow();
+    sub->removeTab(index);
+    if (selected) sub->setCurrentIndex(index - 1);
+    else if (previous) sub->setCurrentWidget(previous);
+    pane->deleteLater();
+}
+
 void refreshSubtabActionBar(QTabWidget* sub) {
     if (!sub) return;
 
@@ -202,11 +217,12 @@ void refreshSubtabActionBar(QTabWidget* sub) {
     const auto actions = selectedPaneActions(sub);
     const bool supported = actions.first && actions.second;
 
-    corner->setVisible(supported);
-    connectButton->setEnabled(
-        supported && actions.first->isEnabled());
-    disconnectButton->setEnabled(
-        supported && actions.second->isEnabled());
+    auto* plus = corner->findChild<QPushButton*>(QStringLiteral("cornerAddSsh"));
+    auto* ssh = dynamic_cast<SshPane*>(sub->currentWidget());
+    const bool extra = ssh && ssh->property("sshExtra").toBool();
+    corner->setVisible(supported || plus);
+    connectButton->setEnabled(supported && actions.first->isEnabled());
+    disconnectButton->setEnabled(supported && (extra || actions.second->isEnabled()));
 
     const QString protocol =
         dynamic_cast<SshPane*>(sub->currentWidget())
@@ -215,13 +231,14 @@ void refreshSubtabActionBar(QTabWidget* sub) {
 
     connectButton->setToolTip(
         QStringLiteral("Conectar ") + protocol);
-    disconnectButton->setToolTip(
-        QStringLiteral("Desconectar ") + protocol);
+    disconnectButton->setToolTip(extra
+        ? QStringLiteral("Cerrar esta sesión SSH adicional")
+        : QStringLiteral("Desconectar ") + protocol);
     connectButton->setAccessibleName(connectButton->toolTip());
     disconnectButton->setAccessibleName(disconnectButton->toolTip());
 }
 
-void installSubtabActionBar(QTabWidget* sub) {
+void installSubtabActionBar(QTabWidget* sub, std::function<void()> addSsh = {}) {
     if (!sub || sub->cornerWidget(Qt::TopRightCorner)) return;
 
     auto* corner = new QWidget(sub);
@@ -245,6 +262,16 @@ void installSubtabActionBar(QTabWidget* sub) {
         disconnectButton, ConnectionActionUi::Action::Disconnect,
         QStringLiteral("Desconectar"));
 
+    if (addSsh) {
+        auto* plus = new QPushButton(QStringLiteral("+"),corner);
+        plus->setObjectName(QStringLiteral("cornerAddSsh"));
+        plus->setFixedSize(28,28);
+        plus->setToolTip(QStringLiteral("Nueva sesión SSH"));
+        plus->setAccessibleName(plus->toolTip());
+        bar->addWidget(plus);
+        QObject::connect(plus,&QPushButton::clicked,sub,
+                         [action=std::move(addSsh)](){action();});
+    }
     bar->addWidget(connectButton);
     bar->addWidget(disconnectButton);
 
@@ -261,8 +288,13 @@ void installSubtabActionBar(QTabWidget* sub) {
     QObject::connect(
         disconnectButton, &QPushButton::clicked,
         sub, [sub]() {
-            const auto actions = selectedPaneActions(sub);
-            if (actions.second) actions.second->click();
+            auto* ssh = dynamic_cast<SshPane*>(sub->currentWidget());
+            if (ssh && ssh->property("sshExtra").toBool()) {
+                closeExtraSsh(sub,ssh);
+            } else {
+                const auto actions = selectedPaneActions(sub);
+                if (actions.second) actions.second->click();
+            }
             refreshSubtabActionBar(sub);
         });
 
@@ -2410,7 +2442,7 @@ void MainWindow::renderDashboard() {
                 for(int n=0;n<sub->count();++n) {
                     if(kind==kSsh) {
                         auto* ssh=dynamic_cast<SshPane*>(sub->widget(n));
-                        if(ssh) live=ssh->connected();
+                        if(ssh) live=live || ssh->connected();
                     } else if(kind==kVnc) {
                         auto* vnc=dynamic_cast<VncPane*>(sub->widget(n));
                         if(vnc) live=vnc->connected();
@@ -2674,7 +2706,7 @@ bool MainWindow::isOpen(const QString& id) const {
     auto* sub = savedSubtab(id);
     if (!sub) return false;
     for (int i=0; i<sub->count(); ++i) {
-        if (auto* ssh=dynamic_cast<SshPane*>(sub->widget(i)); ssh && ssh->connected()) return true;
+        if (auto* ssh=dynamic_cast<SshPane*>(sub->widget(i)); ssh && ssh->busy()) return true;
         if (auto* vnc=dynamic_cast<VncPane*>(sub->widget(i)); vnc && vnc->connected()) return true;
     }
     return false;
@@ -2878,18 +2910,72 @@ void MainWindow::restoreTabOrder() {
     syncingTabs_ = previousSync;
 }
 
+QString MainWindow::savedTabSignature(const ConnectProfile& profile) const {
+    QJsonArray signature{profile.host, profile.sshUser, profile.sshPort,
+                         profile.vncPort, profile.hasSsh, profile.hasVnc, profile.hasSunshine};
+    for (const auto& entry : vsCodeTabs_.value(profile.id)) {
+        signature.append(entry.first);
+        signature.append(entry.second);
+    }
+    return QString::fromUtf8(QJsonDocument(signature).toJson(QJsonDocument::Compact));
+}
+
+SshPane* MainWindow::createSavedSsh(const ConnectProfile& profile, QTabWidget* sub) {
+    auto* ssh = new SshPane(profile.host,profile.sshPort,profile.sshUser,sub);
+    ssh->setProperty("sshSessionId",QUuid::createUuid().toString(QUuid::WithoutBraces));
+    ssh->setAccessGuard([this](){return ensureVaultReady();});
+    ssh->setConnectRequestHandler([this,id=profile.id,ssh](){connectSavedSsh(id,ssh);});
+    return ssh;
+}
+
+void MainWindow::addSavedSsh(const QString& id, QTabWidget* sub) {
+    if (!ensureVaultReady() || !sub || savedSubtab(id)!=sub) return;
+    // Secrets preserves the existing single-flight interactive operation contract.
+    if (structureInFlight_) {
+        showBriefNotice(QStringLiteral("Secrets ocupado: termina la operación anterior"));
+        return;
+    }
+    const auto it = std::find_if(profiles_.cbegin(),profiles_.cend(),
+        [&id](const ConnectProfile& p){return p.id==id;});
+    if (it==profiles_.cend() || !it->hasSsh ||
+        !dynamic_cast<SshPane*>(sub->widget(0))) return;
+    auto* ssh=createSavedSsh(*it,sub);
+    ssh->setProperty("sshExtra",true);
+    const quint64 number=++sshSequence_[id];
+    const QString label=QStringLiteral("SSH%1").arg(number);
+    int position=1;
+    while (position<sub->count() && dynamic_cast<SshPane*>(sub->widget(position))) ++position;
+    sub->insertTab(position,ssh,QIcon(QDir(moduleRoot_).filePath(
+        QStringLiteral("assets/neebles-connect-ssh-256.png"))),label);
+    auto* close = new QToolButton(sub->tabBar());
+    close->setText(QStringLiteral("×"));
+    close->setAutoRaise(true);
+    close->setFixedSize(20,20);
+    close->setToolTip(QStringLiteral("Cerrar ")+label);
+    close->setAccessibleName(close->toolTip());
+    sub->tabBar()->setTabButton(position,QTabBar::RightSide,close);
+    const QPointer<SshPane> guarded(ssh);
+    QObject::connect(close,&QToolButton::clicked,sub,[this,sub,guarded](){
+        if (guarded) closeExtraSsh(sub,guarded);
+        refreshVisualState();
+    });
+    sub->setCurrentWidget(ssh);
+    ssh->setFocus(Qt::OtherFocusReason);
+    connectSavedSsh(id,ssh);
+    refreshVisualState();
+}
+
 void MainWindow::buildSavedTab(const ConnectProfile& profile) {
     if (savedSubtab(profile.id) || !vaultReady_) return;
     auto* sub = new QTabWidget(tabs_);
     sub->setDocumentMode(true);
     sub->setTabsClosable(false);
+    sub->setProperty("savedTabSignature",savedTabSignature(profile));
     auto image = [this](const QString& file)->QIcon {
         return QIcon(QDir(moduleRoot_).filePath(QStringLiteral("assets/") + file));
     };
     if (profile.hasSsh) {
-        auto* ssh = new SshPane(profile.host, profile.sshPort, profile.sshUser, sub);
-        ssh->setAccessGuard([this]() {return ensureVaultReady();});
-        ssh->setConnectRequestHandler([this,id=profile.id]() { connectSaved(id,kSsh); });
+        auto* ssh = createSavedSsh(profile,sub);
         sub->addTab(ssh,image(QStringLiteral("neebles-connect-ssh-256.png")),QStringLiteral("SSH"));
     }
     if (profile.hasVnc) {
@@ -2918,7 +3004,9 @@ void MainWindow::buildSavedTab(const ConnectProfile& profile) {
         empty->setAlignment(Qt::AlignCenter);
         sub->addTab(empty,QStringLiteral("Sin conexiones"));
     }
-    installSubtabActionBar(sub);
+    std::function<void()> addSsh;
+    if (profile.hasSsh) addSsh=[this,id=profile.id,sub](){addSavedSsh(id,sub);};
+    installSubtabActionBar(sub,std::move(addSsh));
     QObject::connect(sub,&QTabWidget::currentChanged,this,[this](int){refreshVisualState();});
     const int index=tabs_->addTab(sub,profile.name);
     tabs_->tabBar()->setTabData(index,profile.id);
@@ -2943,7 +3031,8 @@ void MainWindow::syncSavedTabs() {
         delete page;
     }
     for (const ConnectProfile& p : profiles_) {
-        if (auto* sub=savedSubtab(p.id); sub && !isOpen(p.id)) {
+        if (auto* sub=savedSubtab(p.id); sub && !isOpen(p.id) &&
+            sub->property("savedTabSignature").toString()!=savedTabSignature(p)) {
             for(int i=1;i<tabs_->count();++i)
                 if(tabs_->widget(i)==sub) {tabs_->removeTab(i);delete sub;break;}
         }
@@ -2967,9 +3056,13 @@ void MainWindow::syncSavedTabs() {
 
 void MainWindow::refreshVisualState() {
     if (!sidebar_ || !tabs_) return;
-    if (auto* sub = qobject_cast<QTabWidget*>(
-            tabs_->currentWidget()))
+    if (auto* sub = qobject_cast<QTabWidget*>(tabs_->currentWidget())) {
         refreshSubtabActionBar(sub);
+        if (auto* corner=sub->cornerWidget(Qt::TopRightCorner)) {
+            if (auto* plus=corner->findChild<QPushButton*>(QStringLiteral("cornerAddSsh")))
+                plus->setEnabled(ensureVaultReady() && !structureInFlight_);
+        }
+    }
     QWidget* pane=nullptr; int protocol=-1;
     const bool compact=activeConnection(&pane,&protocol);
     if(lastCompact_!=compact) {
@@ -3076,12 +3169,59 @@ void MainWindow::refreshVisualState() {
             if(!sub)continue;
             for(int i=0;i<sub->count();++i){
                 auto* pane=sub->widget(i);
-                if(auto* ssh=dynamic_cast<SshPane*>(pane))snapshot[profile.id+QStringLiteral(":ssh")]=ssh->connected();
+                if(auto* ssh=dynamic_cast<SshPane*>(pane)) {
+                    const QString key=profile.id+QStringLiteral(":ssh");
+                    snapshot[key]=snapshot.value(key,false) || ssh->connected();
+                }
                 else if(auto* vnc=dynamic_cast<VncPane*>(pane))snapshot[profile.id+QStringLiteral(":vnc")]=vnc->connected();
             }
         }
         if(snapshot!=dashboardStateSnapshot_){dashboardStateSnapshot_=snapshot;renderDashboard();}
     }
+}
+
+void MainWindow::connectSavedSsh(const QString& id, SshPane* pane) {
+    auto* sub=savedSubtab(id);
+    if (!ensureVaultReady() || !sub || !pane || sub->indexOf(pane)<0 || pane->busy()) return;
+    if (structureInFlight_) {
+        showBriefNotice(QStringLiteral("Secrets ocupado: termina la operación anterior"));
+        return;
+    }
+    const quint64 generation=pane->beginCredentialRequest();
+    if (!generation) return;
+    const QPointer<SshPane> target(pane);
+    const bool dispatched=runStructure(QStringLiteral("Leyendo credencial SSH de Secrets…"),[id]() {
+        const ConnectStructures::Store store([](const QJsonObject& req){return secretsRpc(req,10000);});
+        ConnectStructures::Record record;
+        QString error;
+        if (!store.get(QStringLiteral("myconnect"),id,record,&error))
+            return QJsonObject{{QStringLiteral("error"),error}};
+        if (!record.value.contains(QStringLiteral("ssh-name")))
+            return QJsonObject{{QStringLiteral("error"),QStringLiteral("protocol_not_configured")}};
+        return QJsonObject{{QStringLiteral("ok"),true},
+            {QStringLiteral("host"),record.value.value(QStringLiteral("ip"))},
+            {QStringLiteral("port"),record.value.value(QStringLiteral("ssh-port")).toInt(22)},
+            {QStringLiteral("user"),record.value.value(QStringLiteral("ssh-user"))},
+            {QStringLiteral("password"),record.value.value(QStringLiteral("ssh-pass"))}};
+    },[this,id,target,generation](const QJsonObject& answer) {
+        auto* current=savedSubtab(id);
+        if (!target || !current || current->indexOf(target)<0 ||
+            !target->finishCredentialRequest(generation)) return;
+        if (!answer.value(QStringLiteral("ok")).toBool()) {
+            showBriefNotice(QStringLiteral("No se pudo recuperar la credencial SSH"));
+        } else if (!target->matchesEndpoint(answer.value(QStringLiteral("host")).toString(),
+                   answer.value(QStringLiteral("port")).toInt(22),
+                   answer.value(QStringLiteral("user")).toString())) {
+            showBriefNotice(QStringLiteral("Configuración SSH cambió; revisa My Connect"));
+        } else if (ensureVaultReady()) {
+            QString password=answer.value(QStringLiteral("password")).toString();
+            target->connectNow(password);
+            password.fill(QChar('\0'));
+        }
+        refreshVisualState();
+    });
+    if (!dispatched && target) target->finishCredentialRequest(generation);
+    refreshVisualState();
 }
 
 void MainWindow::connectSaved(const QString& id, int protocol) {
@@ -3091,26 +3231,27 @@ void MainWindow::connectSaved(const QString& id, int protocol) {
     if (profileIt == profiles_.cend()) return;
     if ((protocol == kSsh && !profileIt->hasSsh) ||
         (protocol == kVnc && !profileIt->hasVnc)) return;
-    if (auto* sub = savedSubtab(id)) {
-        for (int i = 0; i < sub->count(); ++i) {
-            if (protocol == kSsh) {
-                auto* ssh = dynamic_cast<SshPane*>(sub->widget(i));
-                if (ssh && ssh->connected()) {
-                    openProfile(*profileIt, protocol);
-                    return;
-                }
-            } else {
-                auto* vnc = dynamic_cast<VncPane*>(sub->widget(i));
-                if (vnc && vnc->connected()) {
-                    openProfile(*profileIt, protocol);
-                    return;
-                }
-            }
+    auto* sub=savedSubtab(id);
+    if (!sub) {buildSavedTab(*profileIt);sub=savedSubtab(id);}
+    if (protocol==kSsh) {
+        // My Connect's single SSH configuration always opens the permanent tab.
+        if (!sub) return;
+        auto* original=dynamic_cast<SshPane*>(sub->widget(0));
+        if (!original || original->property("sshExtra").toBool()) return;
+        tabs_->setCurrentWidget(sub);
+        sub->setCurrentWidget(original);
+        connectSavedSsh(id,original);
+        return;
+    }
+    if (sub) {
+        for (int i=0;i<sub->count();++i) {
+            auto* vnc=dynamic_cast<VncPane*>(sub->widget(i));
+            if (vnc && vnc->connected()) {openProfile(*profileIt,protocol);return;}
         }
     }
     // Only this worker receives the KDBX value. Never cache passwords inside
     // ConnectProfile, Dashboard or persistent pane callbacks.
-    runStructure(QStringLiteral("Leyendo credencial de Secrets…"), [id,protocol]() {
+    runStructure(QStringLiteral("Leyendo credencial de Secrets…"), [id]() {
         const ConnectStructures::Store store([](const QJsonObject& req) {
             return secretsRpc(req,10000);
         });
@@ -3118,7 +3259,7 @@ void MainWindow::connectSaved(const QString& id, int protocol) {
         QString error;
         if (!store.get(QStringLiteral("myconnect"),id,record,&error))
             return QJsonObject{{QStringLiteral("error"),error}};
-        const QString prefix = protocol == kSsh ? QStringLiteral("ssh") : QStringLiteral("vnc");
+        const QString prefix = QStringLiteral("vnc");
         if (!record.value.contains(prefix + QStringLiteral("-name")))
             return QJsonObject{{QStringLiteral("error"),QStringLiteral("protocol_not_configured")}};
         return QJsonObject{{QStringLiteral("ok"),true},
@@ -3154,16 +3295,6 @@ void MainWindow::openProfile(const ConnectProfile& profile, int protocol, const 
             if(tabs_->tabBar()->tabData(i).toString()==profile.id){tabs_->setCurrentIndex(i);break;}
         for(int i=0;i<sub->count();++i){
             auto* pane=sub->widget(i);
-            if (protocol==kSsh && dynamic_cast<SshPane*>(pane)) {
-                sub->setCurrentIndex(i);
-                QPointer<SshPane> guarded(dynamic_cast<SshPane*>(pane));
-                QString secret=password;
-                QTimer::singleShot(0,sub,[guarded,secret=std::move(secret)]() mutable {
-                    if (guarded) guarded->connectNow(secret);
-                    secret.fill(QChar('\0'));
-                });
-                return;
-            }
             if (protocol==kVnc && dynamic_cast<VncPane*>(pane)) {
                 sub->setCurrentIndex(i);
                 QPointer<VncPane> guarded(dynamic_cast<VncPane*>(pane));
@@ -3248,12 +3379,6 @@ void MainWindow::openProfile(const ConnectProfile& profile, int protocol, const 
             layout->addWidget(label);
             sub->addTab(placeholder, protocolName);
         }
-    }
-    if (!profile.id.startsWith(QStringLiteral("quick:"))) {
-        ssh->setAccessGuard([this]() { return ensureVaultReady(); });
-        vnc->setAccessGuard([this]() { return ensureVaultReady(); });
-        ssh->setConnectRequestHandler([this,id=profile.id]() { connectSaved(id,kSsh); });
-        vnc->setConnectRequestHandler([this,id=profile.id]() { connectSaved(id,kVnc); });
     }
     sub->setCurrentIndex(protocol >= 0 ? protocol : profile.defaultProtocol);
     installSubtabActionBar(sub);
