@@ -30,7 +30,7 @@ La aplicación utiliza un tema oscuro con fondo negro, acentos violetas y cian, 
 - El orden de las pestañas de equipos se conserva mediante el documento cifrado de organización de Secrets.
 - Al seleccionar una conexión SSH o VNC activa, la barra lateral pasa a **modo compacto** para dejar más espacio al contenido. Al volver a una vista administrativa se expande.
 - La barra lateral expandida muestra el logo oficial; la compacta presenta los accesos e instrumentos contextuales.
-- Las acciones **Conectar** y **Desconectar** corresponden siempre al protocolo seleccionado, sin afectar otras sesiones abiertas.
+- Las acciones **Conectar** y **Desconectar** corresponden siempre a la instancia seleccionada, sin afectar otras sesiones abiertas.
 - Los avisos breves informan sobre acciones de la interfaz sin reemplazar el seguimiento de las operaciones.
 
 ### Identidad visual
@@ -91,11 +91,23 @@ SSH utiliza **libssh2** para el transporte y **libvterm** para la terminal integ
 
 - Terminal interactiva con entrada de teclado, redimensionamiento y desplazamiento por el historial disponible.
 - Representación de colores ANSI, Unicode, caracteres de ancho doble y estilos de texto.
-- Selección de texto con el ratón y copia de la selección mediante **Ctrl+Shift+C**.
-- Pegado desde el portapapeles mediante **Ctrl+Shift+V** o clic derecho.
+- Selección de texto con el ratón y copia mediante **Ctrl+C** o **Ctrl+Shift+C**.
+- Sin selección, Ctrl+C conserva su función de interrupción de terminal.
+- Pegado desde el portapapeles mediante **Ctrl+V**, **Ctrl+Shift+V** o clic derecho.
 - El botón contextual **Copiar** envía al portapapeles la salida disponible de la sesión, incluido el historial conservado en memoria.
 - Comprobación de identidad de la clave del servidor SSH antes de autorizar una conexión.
 - Trabajo de red separado del hilo gráfico para evitar bloquear la interfaz ante conexiones o cierres lentos.
+
+### SSH multisesión en My Connect
+
+- Cada equipo conserva una pestaña SSH principal permanente.
+- El botón + crea instancias SSH adicionales independientes.
+- Cada instancia tiene su propia conexión, terminal y estado.
+- Stop en SSH principal desconecta sin eliminar la pestaña.
+- Stop y X en instancias adicionales cierran la conexión y eliminan su pestaña.
+- Las instancias adicionales existen únicamente en memoria.
+- Al reiniciar Connect solo aparece SSH principal.
+- Se reutiliza la configuración del equipo mediante Secrets, sin duplicar credenciales.
 
 ## Conexiones VNC
 
