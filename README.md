@@ -101,7 +101,7 @@ SSH utiliza **libssh2** para el transporte y **libvterm** para la terminal integ
 ### SSH multisesión en My Connect
 
 - Cada equipo conserva una pestaña SSH principal permanente.
-- El botón + crea instancias SSH adicionales independientes.
+- El botón + crea instancias SSH adicionales independientes y solo aparece al seleccionar una pestaña SSH.
 - Cada instancia tiene su propia conexión, terminal y estado.
 - Stop en SSH principal desconecta sin eliminar la pestaña.
 - Stop y X en instancias adicionales cierran la conexión y eliminan su pestaña.
