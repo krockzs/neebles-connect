@@ -44,6 +44,26 @@ class SshMultiSessionTests(unittest.TestCase):
         self.assertIn('terminal_->copyAllTextToClipboard()', self.pane)
         self.assertIn('protocol == kVnc ? static_cast<VncPane*>(pane)->copySelectedMonitor()', self.main)
 
+    def test_plus_icon_and_protocol_visibility(self):
+        body = self.main.split(
+            'void refreshSubtabActionBar('
+        )[1].split('void installSubtabActionBar(')[0]
+
+        self.assertIn(
+            'if (plus) plus->setVisible(ssh != nullptr);',
+            body
+        )
+        self.assertIn('corner->setVisible(supported);', body)
+        self.assertNotIn('supported || plus', body)
+
+        self.assertIn('plus->setIcon(QIcon(glyph));', self.main)
+        self.assertIn('plus->setIconSize(QSize(18,18));', self.main)
+
+        self.assertIn(
+            'if (!dynamic_cast<SshPane*>(sub->currentWidget())) return;',
+            self.main
+        )
+
     def test_host_key_review_rechecks_after_modal(self):
         self.assertIn('review(confirm)!=QMessageBox::Yes || !stillValid()', self.pane)
         self.assertIn('if (!loadPins(doc)) return false;', self.pane)

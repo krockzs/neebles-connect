@@ -220,7 +220,8 @@ void refreshSubtabActionBar(QTabWidget* sub) {
     auto* plus = corner->findChild<QPushButton*>(QStringLiteral("cornerAddSsh"));
     auto* ssh = dynamic_cast<SshPane*>(sub->currentWidget());
     const bool extra = ssh && ssh->property("sshExtra").toBool();
-    corner->setVisible(supported || plus);
+    if (plus) plus->setVisible(ssh != nullptr);
+    corner->setVisible(supported);
     connectButton->setEnabled(supported && actions.first->isEnabled());
     disconnectButton->setEnabled(supported && (extra || actions.second->isEnabled()));
 
@@ -263,9 +264,41 @@ void installSubtabActionBar(QTabWidget* sub, std::function<void()> addSsh = {}) 
         QStringLiteral("Desconectar"));
 
     if (addSsh) {
-        auto* plus = new QPushButton(QStringLiteral("+"),corner);
+        auto* plus = new QPushButton(corner);
         plus->setObjectName(QStringLiteral("cornerAddSsh"));
-        plus->setFixedSize(28,28);
+
+        QPixmap glyph(32,32);
+        glyph.fill(Qt::transparent);
+        {
+            QPainter painter(&glyph);
+            painter.setRenderHint(QPainter::Antialiasing);
+            painter.setPen(QPen(
+                QColor(QStringLiteral("#A855F7")),
+                3.0, Qt::SolidLine, Qt::RoundCap));
+            painter.drawLine(QPointF(7,16),QPointF(25,16));
+            painter.drawLine(QPointF(16,7),QPointF(16,25));
+        }
+
+        plus->setIcon(QIcon(glyph));
+        plus->setIconSize(QSize(18,18));
+        plus->setFixedSize(36,32);
+
+        plus->setStyleSheet(QStringLiteral(
+            "QPushButton {"
+            " background: #09090B;"
+            " border: 1px solid #7C3AED;"
+            " border-radius: 5px;"
+            " padding: 0;"
+            "}"
+            "QPushButton:hover:enabled {"
+            " background: #2E1065;"
+            " border-color: #A855F7;"
+            "}"
+            "QPushButton:disabled {"
+            " background: #09090B;"
+            " border-color: #52525B;"
+            "}"
+        ));
         plus->setToolTip(QStringLiteral("Nueva sesión SSH"));
         plus->setAccessibleName(plus->toolTip());
         bar->addWidget(plus);
@@ -2930,6 +2963,7 @@ SshPane* MainWindow::createSavedSsh(const ConnectProfile& profile, QTabWidget* s
 
 void MainWindow::addSavedSsh(const QString& id, QTabWidget* sub) {
     if (!ensureVaultReady() || !sub || savedSubtab(id)!=sub) return;
+    if (!dynamic_cast<SshPane*>(sub->currentWidget())) return;
     // Secrets preserves the existing single-flight interactive operation contract.
     if (structureInFlight_) {
         showBriefNotice(QStringLiteral("Secrets ocupado: termina la operación anterior"));
